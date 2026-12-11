@@ -653,9 +653,11 @@ void mca_pml_ob1_recv_request_frag_copy_start( mca_pml_ob1_recv_request_t* recvr
     /* Store the amount of bytes in unused cbdata pointer */
     des->des_cbdata = (void *) (intptr_t) bytes_delivered;
     /* Then record an event that will get triggered by a PML progress call which
-     * checks the stream events.  If we get an error, abort.  Should get message
-     * from CUDA code about what went wrong. */
-    result = mca_pml_ob1_record_htod_event("pml", des);
+     * checks the stream events.  The data was unpacked onto the device via the
+     * host-to-device stream, so record the completion event against it.  If we
+     * get an error, abort.  Should get message from CUDA code about what went
+     * wrong. */
+    result = mca_pml_ob1_record_event("pml", des, mca_pml_ob1_get_htod_stream());
     if (OMPI_SUCCESS != result) {
         opal_output(0, "%s:%d FATAL", __FILE__, __LINE__);
         ompi_rte_abort(-1, NULL);
@@ -721,11 +723,12 @@ void mca_pml_ob1_recv_request_progress_rget( mca_pml_ob1_recv_request_t* recvreq
 
     MCA_PML_OB1_RECV_REQUEST_MATCHED(recvreq, &hdr->hdr_rndv.hdr_match);
 
-    /* if receive buffer is not contiguous we can't just RDMA read into it, so
-     * fall back to copy in/out protocol. It is a pity because buffer on the
-     * sender side is already registered. We need to be smarter here, perhaps
-     * do couple of RDMA reads */
-    if (opal_convertor_need_buffers(&recvreq->req_recv.req_base.req_convertor) == true) {
+    /* if receive buffer is not contiguous or the selected BTL cannot directly
+     * access the accelerator buffer, fall back to the copy in/out protocol.
+     * It is a pity because buffer on the sender side is already registered. 
+     * We need to be smarter here, perhaps do couple of RDMA reads */
+    if (opal_convertor_need_buffers(&recvreq->req_recv.req_base.req_convertor) == true ||
+            (recvreq->req_recv.req_base.req_convertor.flags & CONVERTOR_ACCELERATOR)) {
         if (mca_pml_ob1_accelerator_need_buffers(recvreq, btl))
         {
             mca_pml_ob1_recv_request_ack(recvreq, btl, &hdr->hdr_rndv, 0);
@@ -736,6 +739,10 @@ void mca_pml_ob1_recv_request_progress_rget( mca_pml_ob1_recv_request_t* recvreq
     /* lookup bml datastructures */
     bml_endpoint = mca_bml_base_get_endpoint (recvreq->req_recv.req_base.req_proc);
     rdma_bml = mca_bml_base_btl_array_find(&bml_endpoint->btl_rdma, btl);
+
+    if (recvreq->req_recv.req_base.req_convertor.flags & CONVERTOR_ACCELERATOR) {
+        (void) mca_pml_ob1_accelerator_ensure_init();
+    }
 
     if (OPAL_UNLIKELY(NULL == rdma_bml)) {
         if (recvreq->req_recv.req_base.req_convertor.flags & CONVERTOR_ACCELERATOR) {
@@ -914,8 +921,14 @@ void mca_pml_ob1_recv_request_progress_rndv( mca_pml_ob1_recv_request_t* recvreq
     if ((recvreq->req_recv.req_base.req_convertor.flags & CONVERTOR_ACCELERATOR) &&
         (btl->btl_flags & MCA_BTL_FLAGS_ACCELERATOR_COPY_ASYNC_RECV)) {
         opal_accelerator_stream_t *stream = mca_pml_ob1_get_htod_stream();
-        recvreq->req_recv.req_base.req_convertor.flags |= CONVERTOR_ACCELERATOR_ASYNC;
-        recvreq->req_recv.req_base.req_convertor.stream = stream;
+        /* Only switch to asynchronous copies if the stream actually exists.
+         * Lazy init can fail (e.g. stream/event creation errors), in which
+         * case get_htod_stream() returns NULL; fall back to a synchronous
+         * copy rather than installing a NULL stream with the ASYNC flag. */
+        if (NULL != stream) {
+            recvreq->req_recv.req_base.req_convertor.flags |= CONVERTOR_ACCELERATOR_ASYNC;
+            recvreq->req_recv.req_base.req_convertor.stream = stream;
+        }
     }
 }
 
