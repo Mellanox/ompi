@@ -66,6 +66,42 @@ Each component also has its own component-specific parameters; use
 
    shell$ ompi_info --param mtl ofi --level 9
 
+Point-to-point selection on EFA nodes with GPUs
+-----------------------------------------------
+
+Open MPI initializes every available PML and keeps the one that reports the
+highest priority.  The ``cm`` PML reports the priority of its MTL; the ``ofi``
+MTL reports 25 by default, and the ``ob1`` PML reports 20.  On most systems
+``cm`` with the ``ofi`` MTL is therefore selected wherever Libfabric is
+available.
+
+On nodes with GPUs whose MTL would use the ``efa`` provider, the ``ofi`` MTL
+reports a priority of 10 instead, so that the ``ob1`` PML with the ``ofi`` BTL
+is selected.  The ``ofi`` BTL can drive several network interfaces per process,
+where the ``ofi`` MTL drives one, and it can move device buffers with RDMA.
+The rule applies when all of the following hold:
+
+* the node has a GPU, as found from the PCI devices in the hwloc topology (a
+  display controller from NVIDIA or AMD), which every process on the node
+  sees the same way whatever ``CUDA_VISIBLE_DEVICES`` is set to;
+* the provider include and exclude settings allow ``efa``, and Libfabric
+  offers it;
+* the ``mtl_ofi_priority`` MCA parameter has not been set.
+
+Nodes without GPUs and other providers keep the previous selection.  To use
+``cm`` with the ``ofi`` MTL on such a node, select it explicitly, or set the
+MTL's priority, which disables the rule:
+
+.. code-block:: sh
+
+   shell$ mpirun --mca pml cm ...
+   shell$ mpirun --mca mtl_ofi_priority 25 ...
+
+The decision is reported with ``--mca opal_common_ofi_verbose 1``.  All
+processes of a job must use the same PML: a job whose nodes differ (for
+example, some with GPUs and some without) stops at startup with a PML mismatch
+error, and needs ``--mca pml cm`` or ``--mca pml ob1`` on the command line.
+
 Provider and domain selection
 -----------------------------
 
@@ -122,6 +158,40 @@ the matching transport layer and the byte transfer layer:
 The exact diagnostics and available component parameters depend on the Open
 MPI and Libfabric versions in use.  ``ompi_info`` is the authoritative way to
 list the parameters in a particular installation.
+
+Multiple network interfaces in the ``ofi`` BTL
+----------------------------------------------
+
+When a node has more network interfaces than local processes, each process of
+the ``ofi`` BTL opens several of them, one BTL module per interface, and the
+``ob1`` PML spreads traffic over them.  The interfaces are grouped by the PCI
+root complex they sit under, and each process takes its interfaces from one
+root complex: driving concurrent traffic through interfaces under more than one
+root complex can be much slower than using fewer interfaces under one.
+Contiguous blocks of local ranks share a root complex, which with the usual
+placement of one rank per GPU puts each rank on the root complex of its GPU.
+
+.. list-table::
+   :header-rows: 1
+
+   * - MCA parameter
+     - Default
+     - Meaning
+   * - ``btl_ofi_modules_per_proc``
+     - 0
+     - Number of interfaces each process opens; 0 divides them among the
+       local processes.  Experimental.
+   * - ``btl_ofi_frag_size``
+     - 65536
+     - Payload bytes of one fragment, which is also the eager limit and the
+       largest send, clamped to the provider's maximum message size.  Device
+       buffers keep an eager limit of 4 KB unless
+       ``btl_ofi_accelerator_eager_limit`` is set.
+
+Messages up to the fragment size are sent eagerly, without the rendezvous
+round trip.  The receiver copies an eager message once more than a rendezvous
+message, so a stream of messages of 16 KB to 32 KB to one peer can reach more
+bandwidth with a smaller fragment size, at the cost of latency.
 
 LINKx provider
 --------------

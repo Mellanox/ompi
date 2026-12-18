@@ -33,6 +33,9 @@ typedef struct opal_common_ofi_module {
     int output;
     struct fid_fabric *fabric;
     struct fid_domain *domain;
+    /* name of the NIC that domain belongs to, so another component can tell whether
+     * a NIC it picked is the one already open */
+    char *domain_name;
     int fabric_ref_count;
     int domain_ref_count;
 } opal_common_ofi_module_t;
@@ -231,7 +234,7 @@ OPAL_DECLSPEC int opal_common_ofi_fi_getname(fid_t fid, void **addr, size_t *add
 /**
  * Get or create fabric object
  *
- * Reuses existing fabric from fabric_attr->fabric if available,
+ * Reuses cached fabric if fabric_attr->fabric matches it,
  * otherwise creates new fabric using fi_fabric().
  *
  * @param fabric_attr (IN) Fabric attributes
@@ -245,7 +248,7 @@ OPAL_DECLSPEC int opal_common_ofi_fi_fabric(struct fi_fabric_attr *fabric_attr,
 /**
  * Get or create domain object
  *
- * Reuses existing domain from info->domain_attr->domain if available,
+ * Reuses cached domain if info->domain_attr->domain matches it,
  * otherwise creates new domain using fi_domain().
  *
  * @param fabric (IN)      Fabric object
@@ -267,6 +270,28 @@ OPAL_DECLSPEC int opal_common_ofi_fi_domain(struct fid_fabric *fabric, struct fi
  * @return                 OPAL_SUCCESS or error code
  */
 OPAL_DECLSPEC int opal_common_ofi_fabric_release(struct fid_fabric *fabric);
+
+/**
+ * Identify the PCI root complex a provider's NIC sits under
+ *
+ * Returns an opaque key that is equal for two providers exactly when their
+ * NICs hang off the same PCI root complex, and different otherwise.  The
+ * value carries no meaning beyond that comparison, and it is only comparable
+ * within one process.
+ *
+ * This matters because a process that drives concurrent traffic through NICs
+ * under more than one root complex can behave very differently from one that
+ * stays under a single root complex, so a component distributing NICs across
+ * local processes may want to keep each process within one of them.
+ *
+ * @param provider (IN)    Provider info
+ * @param root_id (OUT)    Opaque root complex key
+ *
+ * @return                 OPAL_SUCCESS, or OPAL_ERR_NOT_AVAILABLE when the
+ *                         PCI attributes or the hwloc topology needed to
+ *                         answer the question are not present
+ */
+OPAL_DECLSPEC int opal_common_ofi_pci_root_id(struct fi_info *provider, uintptr_t *root_id);
 
 /**
  * Release domain reference

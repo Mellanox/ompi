@@ -46,6 +46,7 @@ opal_common_ofi_module_t opal_common_ofi = {.prov_include = NULL,
                                             .output = -1,
                                             .fabric = NULL,
                                             .domain = NULL,
+                                            .domain_name = NULL,
                                             .fabric_ref_count = 0,
                                             .domain_ref_count = 0};
 static const char default_prov_exclude_list[] = "shm,sockets,tcp,udp,rstream,usnic,net";
@@ -558,6 +559,54 @@ static int get_provider_nic_pci(struct fi_info *provider, struct fi_pci_attr *pc
     return OPAL_ERR_NOT_AVAILABLE;
 }
 #endif /* OPAL_OFI_PCI_DATA_AVAILABLE */
+
+int opal_common_ofi_pci_root_id(struct fi_info *provider, uintptr_t *root_id)
+{
+#if OPAL_OFI_PCI_DATA_AVAILABLE
+    struct fi_pci_attr pci = {0};
+    hwloc_obj_t obj, top;
+
+    if (NULL == provider || NULL == root_id) {
+        return OPAL_ERR_BAD_PARAM;
+    }
+    /* The topology is not necessarily loaded yet, and it has to be, because
+     * the PCI objects only exist once it is. This is idempotent, so callers
+     * asking about several providers pay for it once. */
+    if (0 > opal_hwloc_base_get_topology() || NULL == opal_hwloc_topology) {
+        return OPAL_ERR_NOT_AVAILABLE;
+    }
+    if (OPAL_SUCCESS != get_provider_nic_pci(provider, &pci)) {
+        return OPAL_ERR_NOT_AVAILABLE;
+    }
+
+    obj = hwloc_get_pcidev_by_busid(opal_hwloc_topology, pci.domain_id, pci.bus_id,
+                                    pci.device_id, pci.function_id);
+    if (NULL == obj) {
+        return OPAL_ERR_NOT_AVAILABLE;
+    }
+
+    /* Climb out of the PCI hierarchy.  The last bridge before a non-IO parent
+     * is the host bridge, and every device under it shares a root complex.
+     * The object address identifies it: all callers read the same topology, so
+     * two devices under one root complex return the same pointer.  It is only
+     * a key, never an ordering -- pointer values differ between processes. */
+    top = obj;
+    while (NULL != obj->parent
+           && (HWLOC_OBJ_BRIDGE == obj->parent->type
+               || HWLOC_OBJ_PCI_DEVICE == obj->parent->type)) {
+        obj = obj->parent;
+        top = obj;
+    }
+
+    *root_id = (uintptr_t) top;
+    return OPAL_SUCCESS;
+#else
+    if (NULL != root_id) {
+        *root_id = 0;
+    }
+    return OPAL_ERR_NOT_AVAILABLE;
+#endif /* OPAL_OFI_PCI_DATA_AVAILABLE */
+}
 
 /**
  * Calculate device distances
@@ -1271,7 +1320,7 @@ error:
 /**
  * Get or create fabric object
  *
- * Reuses existing fabric from fabric_attr->fabric if available,
+ * Reuses cached fabric if fabric_attr->fabric matches it,
  * otherwise creates new fabric using fi_fabric().
  *
  * @param fabric_attr (IN) Fabric attributes
@@ -1286,19 +1335,27 @@ int opal_common_ofi_fi_fabric(struct fi_fabric_attr *fabric_attr,
 
     OPAL_THREAD_LOCK(&opal_common_ofi_mutex);
     
-    if (fabric_attr->fabric) {
+    /* Reuse ONLY if it matches our live cached handle; fi_getinfo() can
+     * report a previously opened (and possibly already closed) fabric in
+     * fabric_attr->fabric, which must not be trusted blindly. */
+    if (NULL != fabric_attr->fabric
+        && fabric_attr->fabric == opal_common_ofi.fabric) {
         *fabric = fabric_attr->fabric;
         opal_common_ofi.fabric_ref_count++;
         opal_output_verbose(1, opal_common_ofi.output, "Reusing existing fabric: %s",
                             fabric_attr->name);
     } else {
+        /* clear any stale handle fi_getinfo may have left behind */
+        fabric_attr->fabric = NULL;
         ret = fi_fabric(fabric_attr, fabric, NULL);
         if (0 != ret) {
             OPAL_THREAD_UNLOCK(&opal_common_ofi_mutex);
             return ret;
         }
-        opal_common_ofi.fabric = *fabric;
-        opal_common_ofi.fabric_ref_count = 1;
+        if (NULL == opal_common_ofi.fabric) {
+            opal_common_ofi.fabric = *fabric;
+            opal_common_ofi.fabric_ref_count = 1;
+        }
     }
 
     OPAL_THREAD_UNLOCK(&opal_common_ofi_mutex);
@@ -1308,8 +1365,12 @@ int opal_common_ofi_fi_fabric(struct fi_fabric_attr *fabric_attr,
 /**
  * Get or create domain object
  *
- * Reuses existing domain from info->domain_attr->domain if available,
- * otherwise creates new domain using fi_domain().
+ * Reuses cached domain if info->domain_attr->domain matches it,
+ * otherwise creates new domain using fi_domain().  A new domain becomes the
+ * shared one only if no shared domain is open yet: a component that opens
+ * several domains, one per NIC, must not replace the domain another component
+ * shares, or that domain's reference count would be lost and the first release
+ * would close it under the other user.
  *
  * @param fabric (IN)      Fabric object
  * @param info (IN)        Provider info
@@ -1324,19 +1385,30 @@ int opal_common_ofi_fi_domain(struct fid_fabric *fabric, struct fi_info *info,
 
     OPAL_THREAD_LOCK(&opal_common_ofi_mutex);
 
-    if (info->domain_attr->domain) {
+    /* Reuse ONLY if it matches our live cached handle; fi_getinfo() can
+     * report a previously opened (and possibly already closed) domain in
+     * domain_attr->domain, which must not be trusted blindly. */
+    if (NULL != info->domain_attr->domain
+        && info->domain_attr->domain == opal_common_ofi.domain) {
         *domain = info->domain_attr->domain;
         opal_common_ofi.domain_ref_count++;
         opal_output_verbose(1, opal_common_ofi.output, "Reusing existing domain: %s",
                             info->domain_attr->name);
     } else {
+        /* clear any stale handle fi_getinfo may have left behind */
+        info->domain_attr->domain = NULL;
         ret = fi_domain(fabric, info, domain, NULL);
         if (0 != ret) {
             OPAL_THREAD_UNLOCK(&opal_common_ofi_mutex);
             return ret;
         }
-        opal_common_ofi.domain = *domain;
-        opal_common_ofi.domain_ref_count = 1;
+        if (NULL == opal_common_ofi.domain) {
+            opal_common_ofi.domain = *domain;
+            opal_common_ofi.domain_ref_count = 1;
+            opal_common_ofi.domain_name = (NULL != info->domain_attr->name)
+                                              ? strdup(info->domain_attr->name)
+                                              : NULL;
+        }
     }
 
     OPAL_THREAD_UNLOCK(&opal_common_ofi_mutex);
@@ -1407,6 +1479,8 @@ int opal_common_ofi_domain_release(struct fid_domain *domain)
                                     __FILE__, __LINE__, fi_strerror(-ret), ret);
             }
             opal_common_ofi.domain = NULL;
+            free(opal_common_ofi.domain_name);
+            opal_common_ofi.domain_name = NULL;
         }
     } else {
         ret = fi_close(&domain->fid);
