@@ -10,6 +10,7 @@
  * Copyright (c) 2022      Amazon.com, Inc. or its affiliates.
  *                         All Rights reserved.
  * Copyright (c) 2026      Triad National Security, LLC. All rights reserved.
+ * Copyright (c) 2026      NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * $COPYRIGHT$
  *
  * Additional copyrights may follow
@@ -226,6 +227,9 @@ int mca_pml_ucx_open(void)
     if (UCS_OK != status) {
         return OMPI_ERROR;
     }
+
+    /* Assume destination reuse for PML traffic. UCC has its own UCP context. */
+    ucp_config_modify(config, "DC_MLX5_FULL_HANDSHAKE_LATENCY", "0ns");
 
     /* Initialize UCX context */
     params.field_mask        = UCP_PARAM_FIELD_FEATURES |
